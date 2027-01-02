@@ -187,10 +187,7 @@ fn adopt_resized_map(resize_guard: &tokio::sync::RwLockWriteGuard<'_, Option<Env
     let env = opened_env(resize_guard)?;
     // Another task may have adopted (or grown) the map while this one waited
     // for the guard: remap only if a txn still can't begin.
-    if !matches!(
-        env.read_txn(),
-        Err(heed::Error::Mdb(heed::MdbError::MapResized))
-    ) {
+    if env.read_txn().is_ok() {
         return Ok(());
     }
     // Safety: `resize_guard` is the coordinator write guard, which excludes
@@ -1123,6 +1120,8 @@ mod tests {
 
     /// Tells [`grow_map_in_child_process`] which store to grow.
     const GROW_MAP_DB_PATH_ENV: &str = "COCOINDEX_TEST_GROW_MAP_DB_PATH";
+    /// Tells [`grow_map_in_child_process`] to exit holding every free reader slot.
+    const FILL_READER_TABLE_ENV: &str = "COCOINDEX_TEST_FILL_READER_TABLE";
     /// The map size the child process opens the store with: far past the
     /// parent's, and room for what the child writes.
     const GROWN_MAP_SIZE: usize = 4 * 1024 * 1024;
@@ -1164,6 +1163,13 @@ mod tests {
             })
             .await
             .unwrap();
+        // Exit holding every free reader slot, as a crashed process would.
+        if std::env::var(FILL_READER_TABLE_ENV).is_ok() {
+            let env = app_store.env();
+            while let Ok(txn) = env.clone().static_read_txn() {
+                std::mem::forget(txn);
+            }
+        }
     }
 
     /// Opens a store with a tiny map and creates an app store in it.
@@ -1184,17 +1190,21 @@ mod tests {
 
     /// Runs [`grow_map_in_child_process`] on the store in `dir`, so the next
     /// txn this process begins fails with `MDB_MAP_RESIZED` unless it adopts
-    /// the new size.
-    fn grow_in_child(dir: &TempDir) {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+    /// the new size. With `fill_reader_table`, the child also leaves no free
+    /// reader slot behind.
+    fn grow_in_child(dir: &TempDir, fill_reader_table: bool) {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
             .args([
                 "state_store::storage::tests::grow_map_in_child_process",
                 "--exact",
                 "--nocapture",
             ])
-            .env(GROW_MAP_DB_PATH_ENV, dir.path())
-            .output()
-            .unwrap();
+            .env(GROW_MAP_DB_PATH_ENV, dir.path());
+        if fill_reader_table {
+            command.env(FILL_READER_TABLE_ENV, "1");
+        }
+        let output = command.output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         // A filter that matches no test also exits 0, so check that it ran.
         assert!(
@@ -1207,7 +1217,7 @@ mod tests {
     /// A [`small_store`] whose map another process has grown.
     async fn store_grown_by_another_process() -> (AppStore, TempDir) {
         let (app_store, dir) = small_store().await;
-        grow_in_child(&dir);
+        grow_in_child(&dir, false);
         (app_store, dir)
     }
 
@@ -1295,7 +1305,7 @@ mod tests {
     async fn adoption_waits_for_a_reader_opened_before_the_growth() {
         let (app_store, dir) = small_store().await;
         let held = app_store.read_txn().await.unwrap();
-        grow_in_child(&dir);
+        grow_in_child(&dir, false);
         let store = app_store.clone();
         let mut read = tokio::spawn(async move { store.read_txn().await.map(|_| ()) });
         assert!(
@@ -1307,6 +1317,23 @@ mod tests {
         drop(held);
         read.await.unwrap().unwrap();
         assert!(app_store.env().info().map_size >= GROWN_MAP_SIZE);
+    }
+
+    /// Adopting needs no free reader slot: a write txn takes none, so a batch
+    /// whose write txn meets `MDB_MAP_RESIZED` must still remap when every
+    /// slot is taken.
+    #[tokio::test]
+    async fn adoption_remaps_when_the_reader_table_is_full() {
+        let (app_store, dir) = small_store().await;
+        grow_in_child(&dir, true);
+        let guard = app_store.storage.inner.env.write().await;
+        let env = opened_env(&guard).unwrap();
+        assert!(matches!(
+            env.read_txn(),
+            Err(heed::Error::Mdb(heed::MdbError::ReadersFull))
+        ));
+        adopt_resized_map(&guard).unwrap();
+        assert!(env.info().map_size >= GROWN_MAP_SIZE);
     }
 
     /// Verifies the coordinator blocks `Env::resize` until every guarded read
